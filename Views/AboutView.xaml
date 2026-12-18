@@ -1,0 +1,147 @@
+<UserControl x:Class="Z8Wall.Views.AboutView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             FontFamily="{StaticResource UiFont}">
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel Margin="0,2,8,18" MaxWidth="920" HorizontalAlignment="Left">
+
+            <!-- Brand card -->
+            <Border Style="{StaticResource GlassCard}" Padding="22,20">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <Image Source="/Assets/Brand/logo-128.png" Width="96" Height="96" VerticalAlignment="Center" RenderOptions.BitmapScalingMode="HighQuality"/>
+                    <StackPanel Grid.Column="1" Margin="20,0,0,0" VerticalAlignment="Center">
+                        <TextBlock Text="Z8WALL" FontSize="30" FontWeight="Bold" FontFamily="{StaticResource DisplayFont}" Foreground="#F5FBFF"/>
+                        <TextBlock Text="Your Desktop. Your Motion. Your Style." FontSize="14" Foreground="{StaticResource TextSecondary}" Margin="0,4,0,0"/>
+                        <TextBlock Text="A Zyo Studio product  ·  Version 1.0.0" FontSize="11.5" Foreground="{StaticResource TextMuted}" Margin="0,6,0,0"/>
+                        <WrapPanel Margin="0,12,0,0">
+                            <Border Background="#102238" BorderBrush="#22405D" BorderThickness="1" CornerRadius="13" Padding="10,4" Margin="0,0,7,6">
+                                <TextBlock Text="Windows 10 / 11" FontSize="10.5" Foreground="#CFE4F8"/>
+                            </Border>
+                            <Border Background="#102238" BorderBrush="#22405D" BorderThickness="1" CornerRadius="13" Padding="10,4" Margin="0,0,7,6">
+                                <TextBlock Text=".NET 10 · WPF" FontSize="10.5" Foreground="#CFE4F8"/>
+                            </Border>
+                            <Border Background="#102238" BorderBrush="#22405D" BorderThickness="1" CornerRadius="13" Padding="10,4" Margin="0,0,7,6">
+                                <TextBlock Text="No third-party libraries" FontSize="10.5" Foreground="#CFE4F8"/>
+                            </Border>
+                            <Border Background="#102238" BorderBrush="#22405D" BorderThickness="1" CornerRadius="13" Padding="10,4" Margin="0,0,7,6">
+                                <TextBlock Text="100% local" FontSize="10.5" Foreground="#CFE4F8"/>
+                            </Border>
+                        </WrapPanel>
+                    </StackPanel>
+                </Grid>
+            </Border>
+
+            <!-- What it does -->
+            <Border Style="{StaticResource GlassCard}" Margin="0,14,0,0">
+                <StackPanel>
+                    <TextBlock Text="WHAT Z8WALL DOES" Style="{StaticResource SectionLabel}"/>
+                    <TextBlock Text="Animated video wallpapers that live behind your desktop icons." Style="{StaticResource CardTitle}" Margin="0,4,0,14"/>
+
+                    <UniformGrid Columns="2">
+                        <StackPanel Orientation="Horizontal" Margin="0,0,14,14">
+                            <Border Width="36" Height="36" CornerRadius="10" Background="#102238" VerticalAlignment="Top">
+                                <TextBlock Text="&#xE768;" FontFamily="{StaticResource IconFont}" FontSize="14" Foreground="{StaticResource Accent}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Border>
+                            <StackPanel Margin="11,0,0,0">
+                                <TextBlock Text="Real desktop wallpaper" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}"/>
+                                <TextBlock Text="H.264 MP4 videos play on Explorer's desktop surface, behind your icons, and recover after Explorer or display changes." Style="{StaticResource Caption}" Margin="0,2,0,0"/>
+                            </StackPanel>
+                        </StackPanel>
+
+                        <StackPanel Orientation="Horizontal" Margin="0,0,14,14">
+                            <Border Width="36" Height="36" CornerRadius="10" Background="#102238" VerticalAlignment="Top">
+                                <TextBlock Text="&#xE8F1;" FontFamily="{StaticResource IconFont}" FontSize="14" Foreground="{StaticResource Accent}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Border>
+                            <StackPanel Margin="11,0,0,0">
+                                <TextBlock Text="Library &amp; imports" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}"/>
+                                <TextBlock Text="Six original demo collections — Anime, Nature, Space, Abstract, Gaming and Minimal — plus your own imported MP4 videos." Style="{StaticResource Caption}" Margin="0,2,0,0"/>
+                            </StackPanel>
+                        </StackPanel>
+
+                        <StackPanel Orientation="Horizontal" Margin="0,0,14,14">
+                            <Border Width="36" Height="36" CornerRadius="10" Background="#102238" VerticalAlignment="Top">
+                                <TextBlock Text="&#xE769;" FontFamily="{StaticResource IconFont}" FontSize="14" Foreground="{StaticResource Warning}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Border>
+                            <StackPanel Margin="11,0,0,0">
+                                <TextBlock Text="Smart auto-pause" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}"/>
+                                <TextBlock Text="Pauses for fullscreen apps and detected games by default, then resumes automatically when they close. Maximized windows and battery are opt-in." Style="{StaticResource Caption}" Margin="0,2,0,0"/>
+                            </StackPanel>
+                        </StackPanel>
+
+                        <StackPanel Orientation="Horizontal" Margin="0,0,14,14">
+                            <Border Width="36" Height="36" CornerRadius="10" Background="#102238" VerticalAlignment="Top">
+                                <TextBlock Text="&#xE945;" FontFamily="{StaticResource IconFont}" FontSize="14" Foreground="{StaticResource Violet}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Border>
+                            <StackPanel Margin="11,0,0,0">
+                                <TextBlock Text="Performance presets" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}"/>
+                                <TextBlock Text="Automatic adapts to AC or battery power; Battery Saver, Balanced and High Quality tune background monitoring cadence." Style="{StaticResource Caption}" Margin="0,2,0,0"/>
+                            </StackPanel>
+                        </StackPanel>
+
+                        <StackPanel Orientation="Horizontal" Margin="0,0,14,14">
+                            <Border Width="36" Height="36" CornerRadius="10" Background="#102238" VerticalAlignment="Top">
+                                <TextBlock Text="&#xE9D9;" FontFamily="{StaticResource IconFont}" FontSize="14" Foreground="{StaticResource Success}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Border>
+                            <StackPanel Margin="11,0,0,0">
+                                <TextBlock Text="Live, honest telemetry" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}"/>
+                                <TextBlock Text="Real CPU, memory and network readings from Windows APIs. Z8Wall never estimates or claims an FPS number." Style="{StaticResource Caption}" Margin="0,2,0,0"/>
+                            </StackPanel>
+                        </StackPanel>
+
+                        <StackPanel Orientation="Horizontal" Margin="0,0,14,14">
+                            <Border Width="36" Height="36" CornerRadius="10" Background="#102238" VerticalAlignment="Top">
+                                <TextBlock Text="&#xE72E;" FontFamily="{StaticResource IconFont}" FontSize="14" Foreground="{StaticResource AccentBright}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Border>
+                            <StackPanel Margin="11,0,0,0">
+                                <TextBlock Text="Private by design" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}"/>
+                                <TextBlock Text="No account, no cloud, no external requests. Settings, wallpapers, thumbnails and logs stay on your PC." Style="{StaticResource Caption}" Margin="0,2,0,0"/>
+                            </StackPanel>
+                        </StackPanel>
+                    </UniformGrid>
+                </StackPanel>
+            </Border>
+
+            <!-- Help & files -->
+            <Border Style="{StaticResource GlassCard}" Margin="0,14,0,0">
+                <StackPanel>
+                    <TextBlock Text="HELP &amp; FILES" Style="{StaticResource SectionLabel}"/>
+                    <TextBlock Text="Local data and documentation" Style="{StaticResource CardTitle}" Margin="0,4,0,6"/>
+                    <TextBlock Text="Everything Z8Wall saves lives under this folder: settings.json, Wallpapers, Thumbnails and Logs." Style="{StaticResource Caption}"/>
+                    <Border Background="#0B1727" CornerRadius="9" Padding="10,8" Margin="0,8,0,0" BorderBrush="#1B3049" BorderThickness="1" HorizontalAlignment="Left">
+                        <TextBlock Text="{Binding DataFolderPath}" FontSize="11" Foreground="#BFD8EF" TextWrapping="Wrap"/>
+                    </Border>
+
+                    <WrapPanel Margin="0,12,0,0">
+                        <Button Style="{StaticResource SecondaryButton}" Margin="0,0,8,8" Padding="12,8" Command="{Binding OpenDataFolderCommand}">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="&#xE8B7;" FontFamily="{StaticResource IconFont}" FontSize="12" VerticalAlignment="Center"/>
+                                <TextBlock Text="Open data folder" Margin="7,0,0,0" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+                        <Button Style="{StaticResource SecondaryButton}" Margin="0,0,8,8" Padding="12,8" Command="{Binding OpenUserGuideCommand}">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="&#xE897;" FontFamily="{StaticResource IconFont}" FontSize="12" VerticalAlignment="Center"/>
+                                <TextBlock Text="Open user guide" Margin="7,0,0,0" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+                        <Button Style="{StaticResource SecondaryButton}" Margin="0,0,8,8" Padding="12,8" Command="{Binding OpenLogFileCommand}">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="&#xE8A5;" FontFamily="{StaticResource IconFont}" FontSize="12" VerticalAlignment="Center"/>
+                                <TextBlock Text="Open log file" Margin="7,0,0,0" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+                    </WrapPanel>
+
+                    <Border Height="1" Background="#1A2E46" Margin="0,4,0,10"/>
+                    <TextBlock Text="Playback quality follows Windows media settings. Z8Wall does not measure or claim a frame rate." Style="{StaticResource Caption}" FontSize="11"/>
+                </StackPanel>
+            </Border>
+
+            <TextBlock Text="© 2026 Zyo Studio. Z8Wall and the Z8 monogram are original work by Zyo Studio." FontSize="11" Foreground="{StaticResource TextMuted}" Margin="4,14,0,0"/>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

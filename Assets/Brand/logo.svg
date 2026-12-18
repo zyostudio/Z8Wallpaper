@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="Z8Wall logo">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#123E66"/>
+      <stop offset="0.48" stop-color="#0A2340"/>
+      <stop offset="1" stop-color="#040B17"/>
+    </linearGradient>
+    <radialGradient id="glowCyan" cx="0.32" cy="0.2" r="0.55">
+      <stop offset="0" stop-color="#2AA9F0" stop-opacity="0.45"/>
+      <stop offset="1" stop-color="#2AA9F0" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowBlue" cx="0.8" cy="0.85" r="0.5">
+      <stop offset="0" stop-color="#1B6EF5" stop-opacity="0.34"/>
+      <stop offset="1" stop-color="#1B6EF5" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="mark" x1="0.1" y1="0.1" x2="0.9" y2="0.9">
+      <stop offset="0" stop-color="#F2FCFF"/>
+      <stop offset="0.34" stop-color="#9BE7FF"/>
+      <stop offset="0.7" stop-color="#3FC4FF"/>
+      <stop offset="1" stop-color="#1A8CFF"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#A6EEFF"/>
+      <stop offset="0.5" stop-color="#59CFFF"/>
+      <stop offset="1" stop-color="#2E8CFF"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1="0" y1="1" x2="0.7" y2="0">
+      <stop offset="0" stop-color="#B9F1FF" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#B9F1FF" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="tileClip">
+      <rect x="40" y="40" width="944" height="944" rx="224"/>
+    </clipPath>
+  </defs>
+
+  <rect x="40" y="40" width="944" height="944" rx="224" fill="url(#bg)"/>
+  <g clip-path="url(#tileClip)">
+    <rect x="40" y="40" width="944" height="944" fill="url(#glowCyan)"/>
+    <rect x="40" y="40" width="944" height="944" fill="url(#glowBlue)"/>
+    <ellipse cx="520" cy="578" rx="400" ry="260" fill="none" stroke="#7ADFFF" stroke-opacity="0.18" stroke-width="6"/>
+    <polygon points="40,120 330,40 520,40 40,430" fill="url(#sheen)"/>
+    <path d="M172 286 H574 V360 L336 638 H574 V714 H172 V640 L410 362 H172 Z" fill="#3DCBFF" fill-opacity="0.24" stroke="#3DCBFF" stroke-opacity="0.3" stroke-width="20" stroke-linejoin="round"/>
+    <path fill-rule="evenodd" fill="#3DCBFF" fill-opacity="0.24" stroke="#3DCBFF" stroke-opacity="0.3" stroke-width="20" stroke-linejoin="round"
+          d="M664 326 H796 L840 370 V446 L796 490 H708 L664 446 Z M708 370 H752 L780 398 V418 L752 446 H708 L680 418 V398 Z"/>
+    <path fill-rule="evenodd" fill="#3DCBFF" fill-opacity="0.24" stroke="#3DCBFF" stroke-opacity="0.3" stroke-width="20" stroke-linejoin="round"
+          d="M620 542 H836 L884 590 V670 L836 718 H668 L620 670 Z M662 590 H742 L790 638 V642 L742 690 H662 L614 642 V638 Z"/>
+    <path fill-rule="evenodd" fill="url(#mark)"
+          d="M664 326 H796 L840 370 V446 L796 490 H708 L664 446 Z M708 370 H752 L780 398 V418 L752 446 H708 L680 418 V398 Z"/>
+    <path fill-rule="evenodd" fill="url(#mark)"
+          d="M620 542 H836 L884 590 V670 L836 718 H668 L620 670 Z M662 590 H742 L790 638 V642 L742 690 H662 L614 642 V638 Z"/>
+    <path fill="url(#mark)" d="M172 286 H574 V360 L336 638 H574 V714 H172 V640 L410 362 H172 Z"/>
+    <polyline points="190,300 556,300" fill="none" stroke="#FFFFFF" stroke-opacity="0.62" stroke-width="3"/>
+    <polygon points="124,236 148,268 116,252 156,260" fill="#77E4FF" fill-opacity="0.86"/>
+  </g>
+  <rect x="40" y="40" width="944" height="944" rx="224" fill="none" stroke="url(#rim)" stroke-width="9"/>
+  <rect x="58" y="58" width="908" height="908" rx="208" fill="none" stroke="#D7F6FF" stroke-opacity="0.16" stroke-width="3"/>
+</svg>

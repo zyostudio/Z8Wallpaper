@@ -1,0 +1,18 @@
+# Build outputs
+bin/
+obj/
+release/
+
+# Visual Studio / Rider / user-specific files
+.vs/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# Local logs / OS junk
+*.log
+Thumbs.db
+desktop.ini
+.DS_Store
