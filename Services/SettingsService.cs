@@ -58,6 +58,13 @@ public sealed class SettingsService
                 Settings.StartWithWindows = true;
                 AppLog.Info("Upgraded settings: Start with Windows is now enabled by default.");
             }
+
+            // Schema 3 adds tray-only startup at sign-in and restore retries.
+            if (previousSchema < 3)
+            {
+                Settings.StartMinimized = true;
+                Settings.RetryRestoreOnFailure = true;
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {

@@ -7,21 +7,23 @@ using System.Text;
 namespace Z8Wall.Services;
 
 /// <summary>
-/// Native desktop video surface. Media Foundation decodes the MP4 into a D3D11
-/// dynamic texture which is drawn by a full-screen shader into a DXGI flip-model
-/// swap chain on a layered child of Explorer's desktop window. Windows 11's raised
-/// desktop only composites layered Progman children that present through DXGI.
+/// Native desktop video surface. Media Foundation decodes the MP4 (hardware
+/// accelerated through a shared D3D11 device when available, with a CPU
+/// fallback) and a full-screen shader draws each frame into a DXGI flip-model
+/// swap chain on a hidden WS_EX_NOREDIRECTIONBITMAP child of Explorer's desktop
+/// window. Windows 11's raised desktop only composites non-redirected swapchain
+/// children placed directly below the icon view and above Explorer's WorkerW
+/// wallpaper layer; layered children are painted over by the static wallpaper.
 /// </summary>
 public sealed unsafe class DxgiVideoSurface : IDisposable
 {
     private const string WindowClassName = "Z8WallDesktopSurface";
 
     private const uint WS_POPUP = 0x80000000;
-    private const uint WS_VISIBLE = 0x10000000;
-    private const uint WS_EX_LAYERED = 0x00080000;
+    private const uint WS_EX_TRANSPARENT = 0x00000020;
+    private const uint WS_EX_NOREDIRECTIONBITMAP = 0x00200000;
     private const uint WS_EX_TOOLWINDOW = 0x00000080;
     private const uint WS_EX_NOACTIVATE = 0x08000000;
-    private const uint LWA_ALPHA = 0x00000002;
 
     private const uint MF_SOURCE_READER_ALL_STREAMS = 0xFFFFFFFE;
     private const uint MF_SOURCE_READER_FIRST_VIDEO_STREAM = 0xFFFFFFFC;
@@ -42,8 +44,12 @@ public sealed unsafe class DxgiVideoSurface : IDisposable
     private const uint D3D11_TEXTURE_ADDRESS_CLAMP = 1;
     private const uint D3D11_COMPARISON_ALWAYS = 1;
 
+    private const uint D3D11_CREATE_DEVICE_VIDEO_SUPPORT = 0x800;
+
     private static readonly Guid IID_ID3D11Texture2D = new("6f15aaf2-d208-4e89-9ab4-489535d34f9c");
+    private static readonly Guid IID_ID3D10Multithread = new("9b7e4e00-342c-4106-a19f-4f2704f689f0");
     private static readonly Guid IID_IMF2DBuffer = new("7dc9d5f9-9ed9-44ec-9bbf-0600bb589f0b");
+    private static readonly Guid IID_IMFDXGIBuffer = new("e7174cfa-1c9e-48b1-8866-626226bfc258");
     private static readonly Guid MF_MT_MAJOR_TYPE = new("48eba18e-f8c9-4687-bf11-0a74c9f96a8f");
     private static readonly Guid MF_MT_SUBTYPE = new("f7e34c9a-42e8-4714-b74b-cb29d72c35e5");
     private static readonly Guid MF_MT_FRAME_SIZE = new("1652c33d-d6b2-4012-b834-72030849a37d");
@@ -53,6 +59,9 @@ public sealed unsafe class DxgiVideoSurface : IDisposable
     private static readonly Guid MFMediaType_Video = new("73646976-0000-0010-8000-00aa00389b71");
     private static readonly Guid MFVideoFormat_RGB32 = new("00000016-0000-0010-8000-00aa00389b71");
     private static readonly Guid MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING = new("fb394f3d-ccf1-42ee-bbb3-f9b845d5681d");
+    private static readonly Guid MF_SOURCE_READER_D3D_MANAGER = new("ec822da2-e1e9-4b29-a0d8-563c719f5269");
+    private static readonly Guid MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING = new("0f81da2c-b537-4672-a8b2-a681b17307a3");
+    private static readonly Guid MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS = new("a634a91c-822b-41b9-a494-4de4643612b0");
 
     private const string VsSource = @"
 cbuffer Params : register(b0) { float4 uvRect; };
@@ -104,9 +113,6 @@ float4 main(VSOut i) : SV_TARGET { return float4(tex.Sample(smp, i.uv).rgb, 1.0)
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool DestroyWindow(IntPtr hWnd);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool SetLayeredWindowAttributes(IntPtr hWnd, uint crKey, byte bAlpha, uint flags);
 
     private static readonly object ClassGate = new();
     private static bool _classRegistered;
@@ -226,6 +232,9 @@ float4 main(VSOut i) : SV_TARGET { return float4(tex.Sample(smp, i.uv).rgb, 1.0)
     private static extern int MFCreateAttributes(out IntPtr attrs, uint size);
 
     [DllImport("mfplat.dll")]
+    private static extern int MFCreateDXGIDeviceManager(out uint resetToken, out IntPtr deviceManager);
+
+    [DllImport("mfplat.dll")]
     private static extern int MFCreateMediaType(out IntPtr mediaType);
 
     [DllImport("mfreadwrite.dll", CharSet = CharSet.Unicode)]
@@ -250,6 +259,18 @@ float4 main(VSOut i) : SV_TARGET { return float4(tex.Sample(smp, i.uv).rgb, 1.0)
 
     private IntPtr _frameTexture;
     private IntPtr _frameSrv;
+    private int _frameW;
+    private int _frameH;
+
+    // Last hardware-decoded frame, kept alive so a paused surface can redraw
+    // after a display resize without asking the decoder for another sample.
+    private IntPtr _lastGpuTexture;
+    private IntPtr _lastGpuSrv;
+
+    private IntPtr _deviceManager;
+    private uint _resetToken;
+    private bool _hardwareReader;
+    private bool _gpuTextureLogged;
 
     private int _bufferW;
     private int _bufferH;
@@ -263,6 +284,7 @@ float4 main(VSOut i) : SV_TARGET { return float4(tex.Sample(smp, i.uv).rgb, 1.0)
     private readonly ManualResetEventSlim _readyEvent = new(false);
     private readonly ManualResetEventSlim _goEvent = new(false);
     private readonly ManualResetEventSlim _stopEvent = new(false);
+    private readonly ManualResetEventSlim _presentedEvent = new(false);
     private readonly AutoResetEvent _wake = new(false);
     private readonly WaitHandle[] _waitHandles;
 
@@ -284,7 +306,7 @@ float4 main(VSOut i) : SV_TARGET { return float4(tex.Sample(smp, i.uv).rgb, 1.0)
     public string? FaultMessage => _faultMessage;
     public event Action? Ended;
 
-    public DxgiVideoSurface(string path, int width, int height, bool loop)
+    public DxgiVideoSurface(string path, int width, int height, bool loop, Action<IntPtr>? attachWindow = null)
     {
         _path = path;
         _loop = loop;
@@ -297,6 +319,9 @@ float4 main(VSOut i) : SV_TARGET { return float4(tex.Sample(smp, i.uv).rgb, 1.0)
         try
         {
             _hwnd = CreateHostWindow(width, height);
+            // Parent the surface to Explorer before the swap chain exists so DWM/DPI
+            // bounds settle first and the swap chain is created on the final host.
+            attachWindow?.Invoke(_hwnd);
             CreateDeviceAndSwapChain(width, height);
             CreatePipelineResources();
 
@@ -322,18 +347,19 @@ float4 main(VSOut i) : SV_TARGET { return float4(tex.Sample(smp, i.uv).rgb, 1.0)
     private static IntPtr CreateHostWindow(int width, int height)
     {
         EnsureWindowClass();
+        // Created hidden (no WS_VISIBLE) as a plain popup; the desktop host converts it
+        // into a WS_CHILD below SHELLDLL_DefView, then shows it after the first frame.
+        // WS_EX_NOREDIRECTIONBITMAP lets DWM composite the flip-model swap chain inside
+        // the raised desktop; WS_EX_LAYERED surfaces are not composited there.
         var hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             WindowClassName,
             "Z8Wall Desktop Surface",
-            WS_POPUP | WS_VISIBLE,
+            WS_POPUP,
             0, 0, width, height,
             IntPtr.Zero, IntPtr.Zero, GetModuleHandleW(null), IntPtr.Zero);
         if (hwnd == IntPtr.Zero)
             throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not create the desktop surface window.");
-        // Must be set before the window is parented to Progman; the raised desktop only
-        // composites layered surfaces.
-        SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
         return hwnd;
     }
 
@@ -357,8 +383,9 @@ float4 main(VSOut i) : SV_TARGET { return float4(tex.Sample(smp, i.uv).rgb, 1.0)
             Flags = 0
         };
 
-        int hr = D3D11CreateDeviceAndSwapChain(IntPtr.Zero, D3D_DRIVER_TYPE_HARDWARE, IntPtr.Zero, 0,
-            null, 0, D3D11_SDK_VERSION, ref desc, out var swap, out var device, out var level, out var context);
+        int hr = D3D11CreateDeviceAndSwapChain(IntPtr.Zero, D3D_DRIVER_TYPE_HARDWARE, IntPtr.Zero,
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT, null, 0, D3D11_SDK_VERSION, ref desc,
+            out var swap, out var device, out var level, out var context);
         if (hr < 0)
             throw new InvalidOperationException($"Direct3D 11 could not start (HRESULT 0x{hr:X8}).");
 
@@ -368,6 +395,40 @@ float4 main(VSOut i) : SV_TARGET { return float4(tex.Sample(smp, i.uv).rgb, 1.0)
         _bufferW = width;
         _bufferH = height;
         AppLog.Info($"DXGI surface created: {width}x{height}, feature level 0x{level:X}.");
+
+        // Hardware decoding and video processing run on Media Foundation worker
+        // threads against this same device, so serialize immediate-context access.
+        if (QueryInterface(_device, IID_ID3D10Multithread, out var multithread) >= 0 && multithread != IntPtr.Zero)
+        {
+            var mtVt = *(void***)multithread;
+            ((delegate* unmanaged[Stdcall]<IntPtr, int, int>)mtVt[5])(multithread, 1);
+            ReleaseCom(ref multithread);
+        }
+
+        CreateDeviceManager();
+    }
+
+    private void CreateDeviceManager()
+    {
+        int hr = MFCreateDXGIDeviceManager(out _resetToken, out _deviceManager);
+        if (hr < 0 || _deviceManager == IntPtr.Zero)
+        {
+            _deviceManager = IntPtr.Zero;
+            AppLog.Warn($"DXGI device manager could not be created (0x{hr:X8}); using CPU decoding.");
+            return;
+        }
+
+        // IMFDXGIDeviceManager vtable (after IUnknown): CloseDeviceHandle(3),
+        // GetVideoService(4), LockDevice(5), OpenDeviceHandle(6), ResetDevice(7),
+        // TestDevice(8), UnlockDevice(9).
+        var managerVt = *(void***)_deviceManager;
+        hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, int>)managerVt[7])(
+            _deviceManager, _device, _resetToken);
+        if (hr < 0)
+        {
+            AppLog.Warn($"DXGI device manager could not bind the renderer device (0x{hr:X8}); using CPU decoding.");
+            ReleaseCom(ref _deviceManager);
+        }
     }
 
     private void CreatePipelineResources()
@@ -483,6 +544,9 @@ float4 main(VSOut i) : SV_TARGET { return float4(tex.Sample(smp, i.uv).rgb, 1.0)
     // ---------------------------------------------------------------- public controls
     public void Go() => _goEvent.Set();
 
+    /// <summary>Waits until the first decoded frame has been presented to the swap chain.</summary>
+    public bool WaitForFirstFrame(int timeoutMs) => _presentedEvent.Wait(Math.Max(0, timeoutMs));
+
     public void SetPlaying(bool playing)
     {
         if (_disposed) return;
@@ -553,7 +617,6 @@ float4 main(VSOut i) : SV_TARGET { return float4(tex.Sample(smp, i.uv).rgb, 1.0)
             _videoW = vw;
             _videoH = vh;
             _videoStride = stride;
-            CreateFrameTexture(vw, vh);
             RecomputeUvRect();
 
             readySignalled = true;
@@ -575,6 +638,8 @@ float4 main(VSOut i) : SV_TARGET { return float4(tex.Sample(smp, i.uv).rgb, 1.0)
                 if (_initError is null && _faultMessage is not null) _initError = _faultMessage;
                 _readyEvent.Set();
             }
+            ReleaseCom(ref _lastGpuSrv);
+            ReleaseCom(ref _lastGpuTexture);
             ReleaseCom(ref reader);
             ReleaseCom(ref _frameSrv);
             ReleaseCom(ref _frameTexture);
@@ -692,9 +757,16 @@ float4 main(VSOut i) : SV_TARGET { return float4(tex.Sample(smp, i.uv).rgb, 1.0)
                 pauseAccumMs += clock.ElapsedMilliseconds - pauseStart;
             }
 
-            UploadSample(sample);
-            ReleaseCom(ref sample);
-            DrawCurrentFrame();
+            if (!TryDrawGpuSample(sample))
+            {
+                UploadSample(sample);
+                ReleaseCom(ref sample);
+                DrawCurrentFrame();
+            }
+            else
+            {
+                ReleaseCom(ref sample);
+            }
             firstPresented = true;
         }
     }
@@ -709,6 +781,14 @@ float4 main(VSOut i) : SV_TARGET { return float4(tex.Sample(smp, i.uv).rgb, 1.0)
         {
             AppLog.Warn("Desktop surface ended handler failed: " + ex.Message);
         }
+    }
+
+    private void EnsureCpuFrameTexture()
+    {
+        if (_frameTexture != IntPtr.Zero && _frameW == _videoW && _frameH == _videoH) return;
+        CreateFrameTexture(_videoW, _videoH);
+        _frameW = _videoW;
+        _frameH = _videoH;
     }
 
     private void CreateFrameTexture(int width, int height)
@@ -744,6 +824,72 @@ float4 main(VSOut i) : SV_TARGET { return float4(tex.Sample(smp, i.uv).rgb, 1.0)
         _frameSrv = srv;
     }
 
+    /// <summary>
+    /// Draws a hardware-decoded Media Foundation sample straight from its DXGI
+    /// texture. Returns false when the sample is CPU-backed, in which case the
+    /// caller uploads it through <see cref="UploadSample"/>.
+    /// </summary>
+    private bool TryDrawGpuSample(IntPtr sample)
+    {
+        if (!_hardwareReader) return false;
+
+        var sampleVt = *(void***)sample;
+        IntPtr buffer = IntPtr.Zero;
+        int hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)sampleVt[41])(sample, &buffer);
+        if (hr < 0 || buffer == IntPtr.Zero)
+        {
+            ReleaseCom(ref buffer);
+            return false;
+        }
+
+        if (QueryInterface(buffer, IID_IMFDXGIBuffer, out var dxgiBuffer) < 0 || dxgiBuffer == IntPtr.Zero)
+        {
+            ReleaseCom(ref buffer);
+            return false;
+        }
+
+        IntPtr texture = IntPtr.Zero;
+        var dxgiVt = *(void***)dxgiBuffer;
+        var iidTexture = IID_ID3D11Texture2D;
+        hr = ((delegate* unmanaged[Stdcall]<IntPtr, Guid*, IntPtr*, int>)dxgiVt[3])(dxgiBuffer, &iidTexture, &texture);
+        ReleaseCom(ref dxgiBuffer);
+        ReleaseCom(ref buffer);
+        if (hr < 0 || texture == IntPtr.Zero)
+        {
+            ReleaseCom(ref texture);
+            return false;
+        }
+
+        var texVt = *(void***)texture;
+        var texDesc = new D3D11_TEXTURE2D_DESC();
+        ((delegate* unmanaged[Stdcall]<IntPtr, D3D11_TEXTURE2D_DESC*, void>)texVt[10])(texture, &texDesc);
+
+        IntPtr srv = IntPtr.Zero;
+        var devVt = *(void***)_device;
+        hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr*, IntPtr*, int>)devVt[7])(_device, texture, null, &srv);
+        if (hr < 0 || srv == IntPtr.Zero)
+        {
+            AppLog.Warn($"Could not sample the hardware video frame (0x{hr:X8}).");
+            ReleaseCom(ref srv);
+            ReleaseCom(ref texture);
+            return false;
+        }
+
+        if (!_gpuTextureLogged)
+        {
+            _gpuTextureLogged = true;
+            AppLog.Info($"Desktop frame source: DXGI texture {texDesc.Width}x{texDesc.Height} format=0x{texDesc.Format:X} " +
+                        $"on hardware reader={_hardwareReader}.");
+        }
+
+        ReleaseCom(ref _lastGpuSrv);
+        ReleaseCom(ref _lastGpuTexture);
+        _lastGpuTexture = texture;
+        _lastGpuSrv = srv;
+        DrawFrame(srv);
+        return true;
+    }
+
     private void RecomputeUvRect()
     {
         if (_videoW <= 0 || _videoH <= 0 || _bufferW <= 0 || _bufferH <= 0) return;
@@ -774,8 +920,37 @@ float4 main(VSOut i) : SV_TARGET { return float4(tex.Sample(smp, i.uv).rgb, 1.0)
         stride = 0;
         error = string.Empty;
 
+        if (_deviceManager != IntPtr.Zero)
+        {
+            if (OpenReaderCore(out reader, out width, out height, out stride, out error, hardware: true))
+            {
+                _hardwareReader = true;
+                AppLog.Info("Desktop decoder: hardware path (D3D11 device manager).");
+                return true;
+            }
+            AppLog.Warn("Hardware decoder unavailable, using CPU decoding: " + error);
+        }
+
+        _hardwareReader = false;
+        if (OpenReaderCore(out reader, out width, out height, out stride, out error, hardware: false))
+        {
+            AppLog.Info("Desktop decoder: CPU path.");
+            return true;
+        }
+        return false;
+    }
+
+    private bool OpenReaderCore(out IntPtr reader, out int width, out int height, out int stride,
+        out string error, bool hardware)
+    {
+        reader = IntPtr.Zero;
+        width = 0;
+        height = 0;
+        stride = 0;
+        error = string.Empty;
+
         IntPtr attrs = IntPtr.Zero;
-        int hr = MFCreateAttributes(out attrs, 2);
+        int hr = MFCreateAttributes(out attrs, hardware ? 4u : 2u);
         if (hr < 0)
         {
             error = $"Media Foundation attributes could not be created (0x{hr:X8}).";
@@ -784,11 +959,36 @@ float4 main(VSOut i) : SV_TARGET { return float4(tex.Sample(smp, i.uv).rgb, 1.0)
 
         try
         {
-            hr = SetU32(attrs, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
-            if (hr < 0)
+            if (hardware)
             {
-                error = $"Video processing could not be enabled (0x{hr:X8}).";
-                return false;
+                hr = SetUnknown(attrs, MF_SOURCE_READER_D3D_MANAGER, _deviceManager);
+                if (hr < 0)
+                {
+                    error = $"The Direct3D device manager could not be attached (0x{hr:X8}).";
+                    return false;
+                }
+                hr = SetU32(attrs, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+                if (hr < 0)
+                {
+                    error = $"Hardware transforms could not be enabled (0x{hr:X8}).";
+                    return false;
+                }
+                // Lets Media Foundation run colorspace conversion and scaling on the GPU.
+                hr = SetU32(attrs, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1);
+                if (hr < 0)
+                {
+                    error = $"Advanced video processing could not be enabled (0x{hr:X8}).";
+                    return false;
+                }
+            }
+            else
+            {
+                hr = SetU32(attrs, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
+                if (hr < 0)
+                {
+                    error = $"Video processing could not be enabled (0x{hr:X8}).";
+                    return false;
+                }
             }
 
             hr = MFCreateSourceReaderFromURL(_path, attrs, out reader);
@@ -881,7 +1081,7 @@ float4 main(VSOut i) : SV_TARGET { return float4(tex.Sample(smp, i.uv).rgb, 1.0)
             return false;
         }
 
-        AppLog.Info($"Desktop video ready: {Path.GetFileName(_path)} -> RGB32 {width}x{height} stride={stride}.");
+        AppLog.Info($"Desktop video ready ({(hardware ? "GPU" : "CPU")}): {Path.GetFileName(_path)} -> RGB32 {width}x{height} stride={stride}.");
         return true;
     }
 
@@ -926,6 +1126,11 @@ float4 main(VSOut i) : SV_TARGET { return float4(tex.Sample(smp, i.uv).rgb, 1.0)
 
     private bool RewindOrReopen(ref IntPtr reader)
     {
+        // Drop references to the previous decoded frame before seeking/reopening so
+        // the decoder can recycle its surface pool cleanly.
+        ReleaseCom(ref _lastGpuSrv);
+        ReleaseCom(ref _lastGpuTexture);
+
         if (TrySeekToStart(reader)) return true;
 
         AppLog.Warn("Media Foundation seek to start failed; reopening the video stream to loop.");
@@ -942,7 +1147,6 @@ float4 main(VSOut i) : SV_TARGET { return float4(tex.Sample(smp, i.uv).rgb, 1.0)
         {
             _videoW = vw;
             _videoH = vh;
-            CreateFrameTexture(vw, vh);
         }
         return true;
     }
@@ -950,6 +1154,11 @@ float4 main(VSOut i) : SV_TARGET { return float4(tex.Sample(smp, i.uv).rgb, 1.0)
     // ---------------------------------------------------------------- frame upload + draw
     private void UploadSample(IntPtr sample)
     {
+        EnsureCpuFrameTexture();
+        // The CPU texture now holds the newest frame; drop any hardware frame used for redraws.
+        ReleaseCom(ref _lastGpuSrv);
+        ReleaseCom(ref _lastGpuTexture);
+
         var sampleVt = *(void***)sample;
         IntPtr buffer = IntPtr.Zero;
         int hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)sampleVt[41])(sample, &buffer);
@@ -1016,6 +1225,17 @@ float4 main(VSOut i) : SV_TARGET { return float4(tex.Sample(smp, i.uv).rgb, 1.0)
 
     private void DrawCurrentFrame()
     {
+        if (_lastGpuSrv != IntPtr.Zero)
+        {
+            DrawFrame(_lastGpuSrv);
+            return;
+        }
+        if (_frameSrv != IntPtr.Zero)
+            DrawFrame(_frameSrv);
+    }
+
+    private void DrawFrame(IntPtr srv)
+    {
         var ctxVt = *(void***)_context;
 
         D3D11_MAPPED_SUBRESOURCE mapped;
@@ -1033,7 +1253,6 @@ float4 main(VSOut i) : SV_TARGET { return float4(tex.Sample(smp, i.uv).rgb, 1.0)
 
         var rtv = _rtv;
         var cb = _constantBuffer;
-        var srv = _frameSrv;
         var sampler = _sampler;
         var vp = new D3D11_VIEWPORT { X = 0, Y = 0, W = _bufferW, H = _bufferH, MinDepth = 0, MaxDepth = 1 };
 
@@ -1051,6 +1270,7 @@ float4 main(VSOut i) : SV_TARGET { return float4(tex.Sample(smp, i.uv).rgb, 1.0)
         hr = ((delegate* unmanaged[Stdcall]<IntPtr, uint, uint, int>)swapVt[8])(_swapChain, 1, 0);
         if (hr < 0)
             throw new InvalidOperationException($"Desktop presentation failed (DXGI 0x{hr:X8}).");
+        _presentedEvent.Set();
     }
 
     private void ResizeSwapChain(int width, int height)
@@ -1112,6 +1332,9 @@ float4 main(VSOut i) : SV_TARGET { return float4(tex.Sample(smp, i.uv).rgb, 1.0)
         ReleaseCom(ref _sampler);
         ReleaseCom(ref _pixelShader);
         ReleaseCom(ref _vertexShader);
+        ReleaseCom(ref _lastGpuSrv);
+        ReleaseCom(ref _lastGpuTexture);
+        ReleaseCom(ref _deviceManager);
         ReleaseCom(ref _frameSrv);
         ReleaseCom(ref _frameTexture);
         ReleaseCom(ref _swapChain);
@@ -1129,6 +1352,7 @@ float4 main(VSOut i) : SV_TARGET { return float4(tex.Sample(smp, i.uv).rgb, 1.0)
             _stopEvent.Dispose();
             _goEvent.Dispose();
             _readyEvent.Dispose();
+            _presentedEvent.Dispose();
         }
         catch
         {
@@ -1174,6 +1398,13 @@ float4 main(VSOut i) : SV_TARGET { return float4(tex.Sample(smp, i.uv).rgb, 1.0)
         var vt = *(void***)target;
         var guid = key;
         return ((delegate* unmanaged[Stdcall]<IntPtr, Guid*, ulong, int>)vt[22])(target, &guid, value);
+    }
+
+    private static int SetUnknown(IntPtr target, Guid key, IntPtr value)
+    {
+        var vt = *(void***)target;
+        var guid = key;
+        return ((delegate* unmanaged[Stdcall]<IntPtr, Guid*, IntPtr, int>)vt[27])(target, &guid, value);
     }
 
     private static int SetGuid(IntPtr target, Guid key, Guid value)

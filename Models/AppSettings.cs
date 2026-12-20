@@ -34,7 +34,9 @@ public sealed class AppSettings : INotifyPropertyChanged
     private bool _pauseOnMaximizedWindows;
     private bool _pauseOnBattery;
     private bool _startWithWindows = true;
+    private bool _startMinimized = true;
     private bool _autoRestoreLastWallpaper = true;
+    private bool _retryRestoreOnFailure = true;
     private string _selectedCategory = CategoryCatalog.All;
     private List<string> _favorites = new();
     private string _monitorPreference = "All";
@@ -42,7 +44,7 @@ public sealed class AppSettings : INotifyPropertyChanged
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
-    public int SchemaVersion { get; set; } = 2;
+    public int SchemaVersion { get; set; } = 3;
 
     /// <summary>Wallpaper currently loaded into the preview (remembered across launches).</summary>
     public string SelectedWallpaperId
@@ -114,10 +116,24 @@ public sealed class AppSettings : INotifyPropertyChanged
         set => Set(ref _startWithWindows, value);
     }
 
+    /// <summary>When Windows launches Z8Wall at sign-in, stay in the tray instead of opening the window.</summary>
+    public bool StartMinimized
+    {
+        get => _startMinimized;
+        set => Set(ref _startMinimized, value);
+    }
+
     public bool AutoRestoreLastWallpaper
     {
         get => _autoRestoreLastWallpaper;
         set => Set(ref _autoRestoreLastWallpaper, value);
+    }
+
+    /// <summary>Keep retrying the last wallpaper restore while Explorer finishes starting after sign-in.</summary>
+    public bool RetryRestoreOnFailure
+    {
+        get => _retryRestoreOnFailure;
+        set => Set(ref _retryRestoreOnFailure, value);
     }
 
     /// <summary>Last category filter in the Wallpaper Library (All, Anime, ..., Imported).</summary>
@@ -148,7 +164,7 @@ public sealed class AppSettings : INotifyPropertyChanged
 
     public void Normalize()
     {
-        SchemaVersion = 2;
+        SchemaVersion = 3;
 
         if (double.IsNaN(Volume) || double.IsInfinity(Volume)) Volume = 0.65;
         Volume = Math.Clamp(Volume, 0.0, 1.0);

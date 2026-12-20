@@ -51,6 +51,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     private bool _previewEnded;
     private bool _suppressSettingSideEffects;
     private long _lastScanTick;
+    private WallpaperItem? _restoreCandidate;
+    private bool _restorePending;
+    private bool _restoreStarted;
+    private bool _uiActive;
 
     private WallpaperItem? _currentWallpaper;
     private PageKey _currentPage = PageKey.Home;
@@ -114,6 +118,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     public event Action<WallpaperItem>? PreviewLoadRequested;
     public event Action? PreviewUnloadRequested;
     public event Action? PreviewRestartRequested;
+
+    /// <summary>Raised once the startup restore pass has finished (succeeded or gave up).</summary>
+    public event Action? RestoreSettled;
 
     public MainViewModel()
     {
@@ -360,6 +367,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     private static readonly Brush DangerBrush = SolidBrush("#FF5D7A");
     private static readonly Brush MutedBrush = SolidBrush("#6D879F");
     private static readonly Brush CyanBrush = SolidBrush("#45C8FF");
+    private static readonly Brush HostLiveBackgroundBrush = SoftBrush("#41D6A0", 28);
+    private static readonly Brush HostPausedBackgroundBrush = SoftBrush("#FFB454", 30);
+    private static readonly Brush HostErrorBackgroundBrush = SoftBrush("#FF5D7A", 32);
+    private static readonly Brush HostIdleBackgroundBrush = SoftBrush("#93ACC4", 22);
 
     private static Brush SolidBrush(string hex)
     {
@@ -379,7 +390,15 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     // ---------------------------------------------------------------- initialization
     public async Task InitializeAsync()
     {
-        if (_initialized) return;
+        if (_shutdown) return;
+        if (_initialized)
+        {
+            // Already bootstrapped (for example a second startup call); still make sure
+            // restore and background state are active without re-scanning the library.
+            BeginRestoreLastWallpaper();
+            UpdateMonitorActivity();
+            return;
+        }
         _initialized = true;
         AppLog.Info("Z8Wall initializing.");
 
@@ -436,37 +455,15 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             OnPropertyChanged(nameof(PreviewStatusText));
         }
 
-        // Restore the last applied desktop wallpaper when enabled. If no last wallpaper is
-        // recorded yet, fall back to the remembered/selected wallpaper so a fresh sign-in
-        // still shows a live wallpaper immediately.
-        if (Settings.AutoRestoreLastWallpaper)
-        {
-            var toRestore = !string.IsNullOrEmpty(Settings.LastAppliedWallpaperId)
-                ? FindById(Settings.LastAppliedWallpaperId)
-                : null;
-            if (toRestore is null && !string.IsNullOrEmpty(Settings.LastAppliedWallpaperId))
-            {
-                AppLog.Warn("Last applied wallpaper was not found in the library: " + Settings.LastAppliedWallpaperId);
-                Settings.LastAppliedWallpaperId = string.Empty;
-            }
-            toRestore ??= selected ?? FindById(Settings.SelectedWallpaperId) ?? AllWallpapers.FirstOrDefault();
-            if (toRestore is not null)
-            {
-                _host.SetPlaybackSettings(Settings.Volume, Settings.IsMuted, Settings.Loop);
-                _host.SetManualPaused(IsManualPaused);
-                _host.SetAutoPause(_pauseDecision);
-                if (_host.Apply(toRestore, Settings.MonitorPreference))
-                {
-                    Settings.LastAppliedWallpaperId = toRestore.Id;
-                    AppLog.Info("Restored last applied wallpaper: " + toRestore.Id);
-                }
-            }
-        }
+        // Restore after the library is loaded: FindById works against a populated collection,
+        // and Explorer has had time to create the desktop window during startup.
+        BeginRestoreLastWallpaper();
 
         ApplyPerformancePolicy();
-        _monitor.Start(PerformancePolicy.TelemetryIntervalMs(Settings.PerformancePreset, _power));
+        _pauseTimer.Interval = TimeSpan.FromMilliseconds(UiActive ? 900 : 1500);
         _pauseTimer.Start();
         RunPauseEvaluation();
+        UpdateMonitorActivity();
         _library.StartWatching();
         try
         {
@@ -478,6 +475,113 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         }
 
         AppLog.Info("Initialization complete.");
+    }
+
+    /// <summary>
+    /// Restores the last applied wallpaper (validated against the loaded library) with bounded
+    /// retries while Explorer finishes starting after sign-in. Falls back to the selected or
+    /// first available wallpaper when nothing has been applied yet.
+    /// </summary>
+    private void BeginRestoreLastWallpaper()
+    {
+        if (_shutdown || _restoreStarted || !Settings.AutoRestoreLastWallpaper) return;
+        _restoreStarted = true;
+
+        WallpaperItem? candidate = null;
+        if (!string.IsNullOrWhiteSpace(Settings.LastAppliedWallpaperId))
+        {
+            candidate = FindById(Settings.LastAppliedWallpaperId);
+            if (candidate is null)
+            {
+                AppLog.Warn("Last applied wallpaper was not found in the library: " + Settings.LastAppliedWallpaperId);
+                Settings.LastAppliedWallpaperId = string.Empty;
+            }
+            else if (!File.Exists(candidate.FilePath))
+            {
+                AppLog.Warn("Last applied wallpaper file is missing: " + candidate.FilePath);
+                Settings.LastAppliedWallpaperId = string.Empty;
+                candidate = null;
+            }
+        }
+
+        if (candidate is null)
+        {
+            candidate = FindById(Settings.SelectedWallpaperId);
+            if (candidate is not null && !File.Exists(candidate.FilePath)) candidate = null;
+        }
+        if (candidate is null)
+        {
+            candidate = AllWallpapers.FirstOrDefault(i => File.Exists(i.FilePath));
+        }
+        if (candidate is null)
+        {
+            AppLog.Info("No wallpaper available to restore.");
+            return;
+        }
+
+        _restoreCandidate = candidate;
+        _restorePending = true;
+        _ = RestoreWallpaperAsync(candidate);
+    }
+
+    private async Task RestoreWallpaperAsync(WallpaperItem candidate)
+    {
+        var maxAttempts = Settings.RetryRestoreOnFailure ? 6 : 1;
+        var delayMs = 1800;
+        try
+        {
+            await Task.Delay(delayMs);
+            for (var attempt = 1; attempt <= maxAttempts; attempt++)
+            {
+                if (_shutdown || !_restorePending) return;
+                if (!File.Exists(candidate.FilePath))
+                {
+                    AppLog.Warn("Restore candidate file missing: " + candidate.FilePath);
+                    return;
+                }
+                if (string.Equals(_host.CurrentWallpaper?.Id, candidate.Id, StringComparison.OrdinalIgnoreCase) && _host.IsApplied)
+                {
+                    Settings.LastAppliedWallpaperId = candidate.Id;
+                    return;
+                }
+
+                _host.SetPlaybackSettings(Settings.Volume, Settings.IsMuted, Settings.Loop);
+                _host.SetManualPaused(IsManualPaused);
+                _host.SetAutoPause(_pauseDecision);
+
+                if (_host.Apply(candidate, Settings.MonitorPreference))
+                {
+                    Settings.LastAppliedWallpaperId = candidate.Id;
+                    AppLog.Info(attempt == 1
+                        ? "Restored last applied wallpaper: " + candidate.Id
+                        : $"Restored last applied wallpaper (attempt {attempt}): {candidate.Id}");
+                    return;
+                }
+
+                AppLog.Warn($"Restore attempt {attempt}/{maxAttempts} failed for '{candidate.Id}': {_host.Status.Message}");
+                if (attempt == maxAttempts) break;
+                delayMs = Math.Min(delayMs + 1200, 6000);
+                await Task.Delay(delayMs);
+            }
+            AppLog.Error("Could not restore wallpaper after retries: " + candidate.Id);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("Wallpaper restore error.", ex);
+        }
+        finally
+        {
+            _restoreCandidate = null;
+            _restorePending = false;
+            try
+            {
+                RestoreSettled?.Invoke();
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("Restore completion handler failed: " + ex.Message);
+            }
+        }
     }
 
     // ---------------------------------------------------------------- navigation
@@ -503,6 +607,73 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 PageKey.About => ("About", "Z8Wall by Zyo Studio."),
                 _ => ("Z8Wall", string.Empty)
             };
+            RaiseShouldPreviewPlay();
+            UpdateMonitorActivity();
+        }
+    }
+
+    /// <summary>True while the main window exists and is visible (not minimized or hidden to tray).</summary>
+    public bool UiActive => _uiActive;
+
+    /// <summary>
+    /// Called by the app when the main window is shown or hidden/minimized. The preview only
+    /// decodes while the window is visible on Home; background/hidden use stays light.
+    /// </summary>
+    public void SetUiActive(bool active)
+    {
+        if (_shutdown || _uiActive == active) return;
+        _uiActive = active;
+        OnPropertyChanged(nameof(UiActive));
+        RaiseShouldPreviewPlay();
+        _pauseTimer.Interval = TimeSpan.FromMilliseconds(active ? 900 : 1500);
+        UpdateMonitorActivity();
+        if (active)
+        {
+            _ = LoadMissingThumbnailsAsync();
+        }
+        else if (_host.CurrentWallpaper is null && _currentWallpaper is null)
+        {
+            _pauseTimer.Stop();
+        }
+    }
+
+    /// <summary>Drops UI-only image caches after the hidden window has been released.</summary>
+    public void ReleaseUiResources()
+    {
+        if (_shutdown) return;
+        foreach (var item in AllWallpapers)
+        {
+            if (item.Thumbnail is not null) item.Thumbnail = null;
+        }
+        foreach (var tile in CategoryTiles)
+        {
+            if (tile.Cover is not null) tile.Cover = null;
+        }
+        _thumbnailMemory.Clear();
+        _cpuSamples.Clear();
+        _ramSamples.Clear();
+        if (_cpuHistory.Count > 0) CpuHistory = Array.Empty<double>();
+        if (_ramHistory.Count > 0) RamHistory = Array.Empty<double>();
+    }
+
+    private void UpdateMonitorActivity()
+    {
+        if (_shutdown) return;
+        var needTelemetry = _uiActive && (IsHomePage || IsPerformancePage);
+        if (needTelemetry)
+        {
+            if (!_monitor.IsRunning)
+            {
+                _monitor.Start(PerformancePolicy.TelemetryIntervalMs(Settings.PerformancePreset, _power));
+            }
+            else
+            {
+                _monitor.SetInterval(PerformancePolicy.TelemetryIntervalMs(Settings.PerformancePreset, _power));
+            }
+        }
+        else if (_monitor.IsRunning)
+        {
+            _monitor.Stop();
         }
     }
 
@@ -659,7 +830,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
     private async Task LoadMissingThumbnailsAsync()
     {
-        if (_shutdown) return;
+        if (_shutdown || !_uiActive) return;
         var pending = AllWallpapers.Where(i => i.Thumbnail is null).ToList();
         if (pending.Count == 0) return;
         if (_thumbWorkerRunning)
@@ -673,7 +844,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         {
             foreach (var item in pending)
             {
-                if (_shutdown) break;
+                if (_shutdown || !_uiActive) break;
                 if (!AllWallpapers.Contains(item) || item.Thumbnail is not null) continue;
 
                 ImageSource image;
@@ -696,7 +867,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         finally
         {
             _thumbWorkerRunning = false;
-            if (_thumbWorkerAgain && !_shutdown)
+            if (_thumbWorkerAgain && !_shutdown && _uiActive)
             {
                 _thumbWorkerAgain = false;
                 _ = LoadMissingThumbnailsAsync();
@@ -1072,7 +1243,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     public string PauseDetail => _pauseDetail;
     public string PreviewFailedMessage { get => _previewFailedMessage; private set { if (Set(ref _previewFailedMessage, value)) OnPropertyChanged(nameof(HasPreviewError)); } }
     public bool HasPreviewError => !string.IsNullOrEmpty(_previewFailedMessage);
-    public bool ShouldPreviewPlay => _currentWallpaper is not null && !_previewFailed && !_previewEnded && !_isManualPaused && !_isAutoPaused;
+    public bool ShouldPreviewStayLoaded => _uiActive && IsHomePage && !_isAutoPaused;
+    public bool ShouldPreviewPlay => ShouldPreviewStayLoaded && _currentWallpaper is not null && !_previewFailed && !_previewEnded && !_isManualPaused;
     public string PlayPauseGlyph => ShouldPreviewPlay ? "\uE769" : "\uE768";
     public string PlayPauseTooltip => ShouldPreviewPlay ? "Pause playback" : "Play playback";
 
@@ -1110,6 +1282,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
     private void RaiseShouldPreviewPlay()
     {
+        OnPropertyChanged(nameof(ShouldPreviewStayLoaded));
         OnPropertyChanged(nameof(ShouldPreviewPlay));
         OnPropertyChanged(nameof(PlayPauseGlyph));
         OnPropertyChanged(nameof(PlayPauseTooltip));
@@ -1216,6 +1389,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     {
         try
         {
+            // A manual apply supersedes any startup restore still waiting to retry.
+            _restorePending = false;
+            _restoreCandidate = null;
             if (!File.Exists(item.FilePath))
             {
                 ShowToast($"The file for “{item.Name}” is missing. Refresh the library or choose another wallpaper.", true);
@@ -1259,10 +1435,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     };
     public Brush HostStateBackgroundBrush => _hostStatus.State switch
     {
-        DesktopHostState.Live => SoftBrush("#41D6A0", 28),
-        DesktopHostState.Paused => SoftBrush("#FFB454", 30),
-        DesktopHostState.Error => SoftBrush("#FF5D7A", 32),
-        _ => SoftBrush("#93ACC4", 22)
+        DesktopHostState.Live => HostLiveBackgroundBrush,
+        DesktopHostState.Paused => HostPausedBackgroundBrush,
+        DesktopHostState.Error => HostErrorBackgroundBrush,
+        _ => HostIdleBackgroundBrush
     };
     public string HostStatusGlyph => _hostStatus.State switch
     {
@@ -1302,14 +1478,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 Settings.LastAppliedWallpaperId = appliedId;
             }
         }
-        else if (status.State == DesktopHostState.Idle)
-        {
-            if (!string.IsNullOrEmpty(Settings.LastAppliedWallpaperId)) Settings.LastAppliedWallpaperId = string.Empty;
-        }
         else if (status.State == DesktopHostState.Error)
         {
             var changedError = previous.State != DesktopHostState.Error || previous.Message != status.Message || previous.Detail != status.Detail;
-            if (changedError && status.Message != "Waiting for the desktop to come back")
+            // Avoid toasts/log noise while the app starts hidden in the tray; restore retries are logged separately.
+            if (_uiActive && changedError && status.Message != "Waiting for the desktop to come back")
             {
                 ShowToast($"{status.Message}. {status.Detail}", true);
             }
@@ -1395,24 +1568,29 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         var decision = PerformancePolicy.EvaluatePause(Settings, _activity, _power);
         _pauseDecision = decision;
 
-        if (_pauseReason != decision.Reason)
+        var reasonChanged = _pauseReason != decision.Reason;
+        var detailChanged = _pauseDetail != decision.Detail;
+        if (reasonChanged)
         {
             _pauseReason = decision.Reason;
             OnPropertyChanged(nameof(PauseReason));
         }
-        if (_pauseDetail != decision.Detail)
+        if (detailChanged)
         {
             _pauseDetail = decision.Detail;
             OnPropertyChanged(nameof(PauseDetail));
         }
 
         SetAutoPausedState(decision.ShouldPause);
+        if (_isAutoPaused && (reasonChanged || detailChanged))
+        {
+            OnPropertyChanged(nameof(PreviewStatusText));
+        }
         var activityText = _activity.DetectionSummary + (_activity.IsValid ? $" · “{Truncate(_activity.WindowTitle, 46)}”" : string.Empty);
         if (ActivitySummary != activityText) ActivitySummary = activityText;
         if (DecisionSummary != decision.Reason) DecisionSummary = decision.Reason;
 
         _host.SetAutoPause(decision);
-        RaiseShouldPreviewPlay();
 
         if (_power.OnAc != _lastPolicyOnAc)
         {
@@ -1602,6 +1780,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             case nameof(AppSettings.SelectedWallpaperId):
             case nameof(AppSettings.LastAppliedWallpaperId):
             case nameof(AppSettings.AutoRestoreLastWallpaper):
+            case nameof(AppSettings.StartMinimized):
+            case nameof(AppSettings.RetryRestoreOnFailure):
             case nameof(AppSettings.ShowSystemMonitor):
                 ScheduleSave();
                 break;
@@ -1723,6 +1903,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         Settings.PauseOnMaximizedWindows = false;
         Settings.PauseOnBattery = false;
         Settings.AutoRestoreLastWallpaper = true;
+        Settings.StartMinimized = true;
+        Settings.RetryRestoreOnFailure = true;
         Settings.ShowSystemMonitor = true;
         Settings.MonitorPreference = "All";
         Settings.SelectedCategory = CategoryCatalog.All;
@@ -1765,6 +1947,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             _pauseTimer.Stop();
             _saveTimer.Stop();
             _toastTimer.Stop();
+            _restorePending = false;
+            _restoreCandidate = null;
         }
         catch
         {

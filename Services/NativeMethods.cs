@@ -17,12 +17,15 @@ internal static class NativeMethods
     public const uint WS_SYSMENU = 0x00080000;
     public const uint WS_CLIPCHILDREN = 0x02000000;
     public const uint WS_CLIPSIBLINGS = 0x04000000;
+    public const uint WS_DISABLED = 0x08000000;
     public const uint WS_EX_APPWINDOW = 0x00040000;
+    public const uint WS_EX_TRANSPARENT = 0x00000020;
     public const uint WS_EX_TOOLWINDOW = 0x00000080;
     public const uint WS_EX_NOACTIVATE = 0x08000000;
     public const uint WS_EX_LAYERED = 0x00080000;
     public const uint WS_EX_NOREDIRECTIONBITMAP = 0x00200000;
-    public const uint LWA_ALPHA = 0x00000002;
+
+    public const int SW_SHOWNOACTIVATE = 4;
 
     public const int GWL_STYLE = -16;
     public const int GWL_EXSTYLE = -20;
@@ -144,8 +147,8 @@ internal static class NativeMethods
     [DllImport("user32.dll")]
     public static extern IntPtr GetParent(IntPtr hWnd);
 
-    [DllImport("user32.dll", SetLastError = true)]
-    public static extern bool SetLayeredWindowAttributes(IntPtr hWnd, uint crKey, byte bAlpha, uint dwFlags);
+    [DllImport("user32.dll")]
+    public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 
     [DllImport("user32.dll")]
     public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);

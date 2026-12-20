@@ -30,6 +30,8 @@ public sealed class SystemMonitorService : IDisposable
     private long _prevNetTickMs;
 
     private long _lastErrorLogTick;
+    private NetworkInterface[] _networkSelection = Array.Empty<NetworkInterface>();
+    private long _nextNetworkSelectionTick;
 
     private static readonly string[] VirtualAdapterHints =
     {
@@ -48,6 +50,11 @@ public sealed class SystemMonitorService : IDisposable
     public int IntervalMs
     {
         get { lock (_gate) return _intervalMs; }
+    }
+
+    public bool IsRunning
+    {
+        get { lock (_gate) return _started && !_disposed; }
     }
 
     public void Start(int intervalMs)
@@ -199,17 +206,58 @@ public sealed class SystemMonitorService : IDisposable
         downloadBps = uploadBps = 0;
         try
         {
+            var now = Environment.TickCount64;
+            if (_networkSelection.Length == 0 || now >= _nextNetworkSelectionTick)
+            {
+                _networkSelection = SelectNetworkInterfaces();
+                _nextNetworkSelectionTick = now + 10_000;
+            }
+
+            long received = 0, sent = 0;
+            foreach (var ni in _networkSelection)
+            {
+                try
+                {
+                    var stats = ni.GetIPv4Statistics();
+                    received += Math.Max(0, stats.BytesReceived);
+                    sent += Math.Max(0, stats.BytesSent);
+                }
+                catch
+                {
+                    // An adapter may disappear; force a selection refresh on the next sample.
+                    _nextNetworkSelectionTick = 0;
+                }
+            }
+
+            if (_hasNetworkSample && now > _prevNetTickMs)
+            {
+                var elapsedSeconds = (now - _prevNetTickMs) / 1000.0;
+                var rxDelta = received >= _prevReceived ? received - _prevReceived : 0;
+                var txDelta = sent >= _prevSent ? sent - _prevSent : 0;
+                downloadBps = rxDelta / elapsedSeconds;
+                uploadBps = txDelta / elapsedSeconds;
+            }
+
+            _prevReceived = received;
+            _prevSent = sent;
+            _prevNetTickMs = now;
+            _hasNetworkSample = true;
+        }
+        catch
+        {
+            _networkSelection = Array.Empty<NetworkInterface>();
+            _nextNetworkSelectionTick = 0;
+            downloadBps = uploadBps = 0;
+        }
+    }
+
+    private static NetworkInterface[] SelectNetworkInterfaces()
+    {
+        try
+        {
+            var interfaces = NetworkInterface.GetAllNetworkInterfaces();
             var candidates = new List<NetworkInterface>();
             var fallback = new List<NetworkInterface>();
-            NetworkInterface[] interfaces;
-            try
-            {
-                interfaces = NetworkInterface.GetAllNetworkInterfaces();
-            }
-            catch
-            {
-                return;
-            }
 
             foreach (var ni in interfaces)
             {
@@ -242,40 +290,11 @@ public sealed class SystemMonitorService : IDisposable
                 }
             }
 
-            var selected = candidates.Count > 0 ? candidates : fallback;
-            long received = 0, sent = 0;
-            foreach (var ni in selected)
-            {
-                try
-                {
-                    var stats = ni.GetIPv4Statistics();
-                    received += Math.Max(0, stats.BytesReceived);
-                    sent += Math.Max(0, stats.BytesSent);
-                }
-                catch
-                {
-                    // Skip adapters whose IPv4 statistics are unavailable.
-                }
-            }
-
-            var now = Environment.TickCount64;
-            if (_hasNetworkSample && now > _prevNetTickMs)
-            {
-                var elapsedSeconds = (now - _prevNetTickMs) / 1000.0;
-                var rxDelta = received >= _prevReceived ? received - _prevReceived : 0;
-                var txDelta = sent >= _prevSent ? sent - _prevSent : 0;
-                downloadBps = rxDelta / elapsedSeconds;
-                uploadBps = txDelta / elapsedSeconds;
-            }
-
-            _prevReceived = received;
-            _prevSent = sent;
-            _prevNetTickMs = now;
-            _hasNetworkSample = true;
+            return (candidates.Count > 0 ? candidates : fallback).ToArray();
         }
         catch
         {
-            downloadBps = uploadBps = 0;
+            return Array.Empty<NetworkInterface>();
         }
     }
 

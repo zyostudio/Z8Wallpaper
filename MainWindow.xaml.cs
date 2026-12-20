@@ -64,7 +64,11 @@ public partial class MainWindow : Window
 
     private void CloseButton_Click(object sender, RoutedEventArgs e) => Close();
 
-    private void Window_StateChanged(object sender, EventArgs e) => UpdateMaximizeVisual();
+    private void Window_StateChanged(object sender, EventArgs e)
+    {
+        UpdateMaximizeVisual();
+        (Application.Current as App)?.OnMainWindowStateChanged(WindowState);
+    }
 
     private void UpdateMaximizeVisual()
     {
@@ -82,6 +86,8 @@ public partial class MainWindow : Window
         // Closing the window keeps Z8Wall (and the live wallpaper) running in the tray.
         e.Cancel = true;
         Hide();
-        (Application.Current as App)?.NotifyHiddenToTray();
+        var app = Application.Current as App;
+        app?.NotifyHiddenToTray();
+        app?.OnMainWindowHidden(this);
     }
 }

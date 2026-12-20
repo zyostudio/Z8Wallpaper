@@ -11,8 +11,8 @@ namespace Z8Wall.Services;
 
 /// <summary>
 /// Hosts the live wallpaper on the real Windows desktop (behind icons).
-/// A native layered surface is parented into Explorer's desktop window and driven by
-/// Media Foundation + DXGI (see <see cref="DxgiVideoSurface"/>). The host keeps it
+/// A native flip-model surface is parented into Explorer's desktop window and driven
+/// by Media Foundation + DXGI (see <see cref="DxgiVideoSurface"/>). The host keeps it
 /// directly below the desktop icon view across Explorer restarts and display changes.
 /// </summary>
 public sealed class DesktopWallpaperHost : IDisposable
@@ -23,7 +23,6 @@ public sealed class DesktopWallpaperHost : IDisposable
         public DxgiVideoSurface Surface { get; }
         public IntPtr ParentHandle { get; set; }
         public IntPtr AnchorHandle { get; set; }
-        public bool Layered { get; set; }
     }
 
     private readonly Dispatcher _dispatcher;
@@ -78,7 +77,7 @@ public sealed class DesktopWallpaperHost : IDisposable
 
         _guardTimer = new DispatcherTimer(DispatcherPriority.Background, _dispatcher)
         {
-            Interval = TimeSpan.FromMilliseconds(1500)
+            Interval = TimeSpan.FromMilliseconds(3000)
         };
         _guardTimer.Tick += (_, _) => GuardTick();
 
@@ -240,14 +239,26 @@ public sealed class DesktopWallpaperHost : IDisposable
                 return;
             }
 
+            // On the raised desktop the static wallpaper is rendered by Explorer's
+            // WorkerW child. If it vanished (Explorer restart, user toggles), bring it
+            // back so it never paints over the live surface.
+            var host = _surfaces[0].ParentHandle;
+            if (DesktopSurfaceLocator.IsRaisedDesktop(host) &&
+                !DesktopSurfaceLocator.EnsureWallpaperWorker(host))
+            {
+                AppLog.Warn("Explorer's raised-desktop WorkerW layer is missing; retrying.");
+                Reattach("desktop wallpaper layer missing");
+                return;
+            }
+
             // Keep the render surface directly below the icon view; other wallpaper helpers
             // (for example Lively) can insert or raise their own Progman children.
             foreach (var entry in _surfaces)
             {
                 var hwnd = entry.Surface.Handle;
-                var needsLayerFix = entry.Layered && !IsLayered(hwnd);
-                if (needsLayerFix) EnsureLayered(hwnd);
-                if (needsLayerFix || !IsDirectlyBelowAnchor(entry))
+                var needsStyleFix = !HasSurfaceStyles(hwnd);
+                if (needsStyleFix) ApplyHostStyles(hwnd);
+                if (needsStyleFix || !NativeMethods.IsWindowVisible(hwnd) || !IsDirectlyBelowAnchor(entry))
                 {
                     PositionSurface(entry, entry.ParentHandle);
                 }
@@ -342,16 +353,21 @@ public sealed class DesktopWallpaperHost : IDisposable
             var target = ComputeTargetRect();
             var width = Math.Max(2, target.Right - target.Left);
             var height = Math.Max(2, target.Bottom - target.Top);
-            video = new DxgiVideoSurface(item.FilePath, width, height, _loop);
+            video = new DxgiVideoSurface(item.FilePath, width, height, _loop,
+                hwnd => AttachWindow(hwnd, desktop));
             video.Ended += () => OnSurfaceEnded(video);
-            var entry = new SurfaceEntry(video);
-            AttachSurface(entry, desktop);
+            var entry = new SurfaceEntry(video)
+            {
+                ParentHandle = desktop.Parent,
+                AnchorHandle = desktop.Anchor
+            };
             _surfaces.Add(entry);
 
             _appliedItem = item;
             _lastLayoutSignature = LayoutSignature();
             SyncPlayback(force: true);
             video.Go();
+            ShowWhenReady(video, entry);
             _guardTimer.Start();
             AppLog.Info($"Desktop host attached via {strategy} (parent=0x{desktop.Parent.ToInt64():X}, below icons) for '{item.Id}' on {EffectiveMonitorPreference}.");
             UpdateStatus();
@@ -401,22 +417,13 @@ public sealed class DesktopWallpaperHost : IDisposable
         }
     }
 
-    private static bool IsLayered(IntPtr hwnd) =>
-        ((uint)(long)NativeMethods.GetWindowLongPtr(hwnd, NativeMethods.GWL_EXSTYLE) & NativeMethods.WS_EX_LAYERED) != 0;
-
-    /// <summary>
-    /// Windows 11 24H2+ Progman only composites layered child windows. Restore the layered
-    /// bit if something strips it and keep the alpha attributes in sync.
-    /// </summary>
-    private static void EnsureLayered(IntPtr hwnd)
+    private static bool HasSurfaceStyles(IntPtr hwnd)
     {
+        var style = (long)NativeMethods.GetWindowLongPtr(hwnd, NativeMethods.GWL_STYLE);
         var exStyle = (long)NativeMethods.GetWindowLongPtr(hwnd, NativeMethods.GWL_EXSTYLE);
-        if ((exStyle & NativeMethods.WS_EX_LAYERED) == 0)
-        {
-            exStyle |= NativeMethods.WS_EX_LAYERED;
-            NativeMethods.SetWindowLongPtr(hwnd, NativeMethods.GWL_EXSTYLE, new IntPtr(exStyle));
-        }
-        NativeMethods.SetLayeredWindowAttributes(hwnd, 0, 255, NativeMethods.LWA_ALPHA);
+        return (style & NativeMethods.WS_CHILD) != 0 &&
+               (exStyle & NativeMethods.WS_EX_NOREDIRECTIONBITMAP) != 0 &&
+               (exStyle & NativeMethods.WS_EX_LAYERED) == 0;
     }
 
     private static void EnsureWorkerWAtBottom(IntPtr parent)
@@ -454,33 +461,38 @@ public sealed class DesktopWallpaperHost : IDisposable
 
     private static void ApplyHostStyles(IntPtr hwnd)
     {
-        // Must be applied before SetParent: a raised-desktop Progman child that is not
-        // layered is never drawn. Match the validated child style + layered ex style.
+        // Must be applied before SetParent. Windows 11 24H2+ raised desktop (Progman with
+        // WS_EX_NOREDIRECTIONBITMAP) only composites non-redirected DXGI swap chain
+        // children: a WS_EX_LAYERED surface is painted over by Explorer's static wallpaper.
+        // Keep the window hidden here; it is shown after the first frame is presented.
         var style = (long)NativeMethods.GetWindowLongPtr(hwnd, NativeMethods.GWL_STYLE);
-        style = (style & ~0x80CF0000L) | 0x54000000L; // WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS
+        style = (style & ~0x80CF0000L) |
+                (long)(NativeMethods.WS_CHILD | NativeMethods.WS_CLIPSIBLINGS | NativeMethods.WS_DISABLED);
         NativeMethods.SetWindowLongPtr(hwnd, NativeMethods.GWL_STYLE, new IntPtr(style));
 
         var exStyle = (long)NativeMethods.GetWindowLongPtr(hwnd, NativeMethods.GWL_EXSTYLE);
-        exStyle &= ~(long)NativeMethods.WS_EX_APPWINDOW;
-        exStyle |= (long)NativeMethods.WS_EX_LAYERED | (long)NativeMethods.WS_EX_TOOLWINDOW | (long)NativeMethods.WS_EX_NOACTIVATE;
+        exStyle &= ~(long)(NativeMethods.WS_EX_APPWINDOW | NativeMethods.WS_EX_LAYERED);
+        exStyle |= (long)(NativeMethods.WS_EX_NOREDIRECTIONBITMAP | NativeMethods.WS_EX_TRANSPARENT |
+                          NativeMethods.WS_EX_TOOLWINDOW | NativeMethods.WS_EX_NOACTIVATE);
         NativeMethods.SetWindowLongPtr(hwnd, NativeMethods.GWL_EXSTYLE, new IntPtr(exStyle));
     }
 
-    private void AttachSurface(SurfaceEntry entry, DesktopSurface desktop)
+    private void AttachWindow(IntPtr hwnd, DesktopSurface desktop)
     {
-        var hwnd = entry.Surface.Handle;
-        if (hwnd == IntPtr.Zero) throw new InvalidOperationException("Desktop surface window handle is not available.");
-
-        entry.Layered = true;
         ApplyHostStyles(hwnd);
         NativeMethods.SetParent(hwnd, desktop.Parent);
-        entry.ParentHandle = desktop.Parent;
-        entry.AnchorHandle = desktop.Anchor;
-        NativeMethods.SetLayeredWindowAttributes(hwnd, 0, 255, NativeMethods.LWA_ALPHA);
-        PositionSurface(entry, desktop.Parent);
+        // Position below the icon view while still hidden; the surface is revealed
+        // once the render thread has presented its first decoded frame.
+        PositionWindow(hwnd, desktop.Parent, desktop.Anchor, show: false);
     }
 
     private void PositionSurface(SurfaceEntry entry, IntPtr host)
+    {
+        var (w, h) = PositionWindow(entry.Surface.Handle, host, entry.AnchorHandle, show: true);
+        entry.Surface.RequestResize(w, h);
+    }
+
+    private (int Width, int Height) PositionWindow(IntPtr hwnd, IntPtr host, IntPtr anchor, bool show)
     {
         var bounds = ComputeTargetRect();
         var rects = new[] { bounds };
@@ -493,24 +505,33 @@ public sealed class DesktopWallpaperHost : IDisposable
 
         // Z-order: sit directly below the icon view (SHELLDLL_DefView) and above any
         // other wallpaper surfaces sharing the same parent.
-        var anchor = entry.AnchorHandle;
         var anchorValid = anchor != IntPtr.Zero &&
                           NativeMethods.IsWindow(anchor) &&
                           NativeMethods.GetParent(anchor) == host;
         var insertAfter = anchorValid ? anchor : IntPtr.Zero; // HWND_TOP when no anchor exists
-        var ok = NativeMethods.SetWindowPos(entry.Surface.Handle, insertAfter, x, y, w, h,
-            NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
+        var flags = NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_FRAMECHANGED |
+                    (show ? NativeMethods.SWP_SHOWWINDOW : 0);
+        var ok = NativeMethods.SetWindowPos(hwnd, insertAfter, x, y, w, h, flags);
         if (!ok)
         {
             var err = Marshal.GetLastWin32Error();
             AppLog.Warn($"SetWindowPos on desktop host failed (Win32 {err}); using {w}Ã—{h} at ({x},{y}).");
         }
-        else if (entry.Layered)
+        else
         {
             EnsureWorkerWAtBottom(host);
         }
 
-        entry.Surface.RequestResize(w, h);
+        return (w, h);
+    }
+
+    private void ShowWhenReady(DxgiVideoSurface video, SurfaceEntry entry)
+    {
+        if (!video.WaitForFirstFrame(2000))
+            AppLog.Warn("First desktop frame took longer than expected; showing the surface anyway.");
+        if (_disposed || !NativeMethods.IsWindow(entry.Surface.Handle)) return;
+        NativeMethods.ShowWindow(entry.Surface.Handle, NativeMethods.SW_SHOWNOACTIVATE);
+        PositionSurface(entry, entry.ParentHandle);
     }
 
     private void CloseSurfaces()
@@ -556,22 +577,19 @@ public sealed class DesktopWallpaperHost : IDisposable
                 var target = ComputeTargetRect();
                 var width = Math.Max(2, target.Right - target.Left);
                 var height = Math.Max(2, target.Bottom - target.Top);
-                var video = new DxgiVideoSurface(_appliedItem.FilePath, width, height, _loop);
-                try
+                var video = new DxgiVideoSurface(_appliedItem.FilePath, width, height, _loop,
+                    hwnd => AttachWindow(hwnd, desktop));
+                var entry = new SurfaceEntry(video)
                 {
-                    video.Ended += () => OnSurfaceEnded(video);
-                    var entry = new SurfaceEntry(video);
-                    AttachSurface(entry, desktop);
-                    _surfaces.Add(entry);
-                }
-                catch
-                {
-                    try { video.Dispose(); } catch { }
-                    throw;
-                }
+                    ParentHandle = desktop.Parent,
+                    AnchorHandle = desktop.Anchor
+                };
+                video.Ended += () => OnSurfaceEnded(video);
+                _surfaces.Add(entry);
                 _lastDesiredPlaying = false;
                 SyncPlayback(force: true);
                 video.Go();
+                ShowWhenReady(video, entry);
             }
             else
             {
@@ -582,12 +600,10 @@ public sealed class DesktopWallpaperHost : IDisposable
                         entry.ParentHandle != desktop.Parent ||
                         entry.AnchorHandle != desktop.Anchor)
                     {
-                        entry.Layered = true;
                         ApplyHostStyles(hwnd);
                         NativeMethods.SetParent(hwnd, desktop.Parent);
                         entry.ParentHandle = desktop.Parent;
                         entry.AnchorHandle = desktop.Anchor;
-                        NativeMethods.SetLayeredWindowAttributes(hwnd, 0, 255, NativeMethods.LWA_ALPHA);
                     }
                     PositionSurface(entry, desktop.Parent);
                 }
@@ -631,7 +647,7 @@ public sealed class DesktopWallpaperHost : IDisposable
         _loop = loop;
         if (loop && loopChanged) _ended = false;
         foreach (var entry in _surfaces) entry.Surface.SetLoop(_loop);
-        if (loopChanged) SyncPlayback(force: false);
+        if (loopChanged && _loop) SyncPlayback(force: false);
         UpdateStatus();
     }
 
@@ -756,7 +772,7 @@ public sealed class DesktopWallpaperHost : IDisposable
 /// A window that can host the live wallpaper surface plus the sibling that should sit
 /// directly above it (the desktop icon view, <c>SHELLDLL_DefView</c>).
 /// </summary>
-public readonly record struct DesktopSurface(IntPtr Parent, IntPtr Anchor, bool NeedsLayered)
+public readonly record struct DesktopSurface(IntPtr Parent, IntPtr Anchor)
 {
     public bool IsValid => Parent != IntPtr.Zero;
 }
@@ -778,18 +794,10 @@ public static class DesktopSurfaceLocator
         var progman = NativeMethods.FindWindowW("Progman", null);
         if (progman != IntPtr.Zero)
         {
-            // Ask Explorer to make sure its wallpaper surface exists. Harmless if already present.
-            try
-            {
-                NativeMethods.SendMessageTimeoutW(progman, 0x052C, new IntPtr(0xD), new IntPtr(0x1),
-                    NativeMethods.SMTO_ABORTIFHUNG, 800, out _);
-                NativeMethods.SendMessageTimeoutW(progman, 0x052C, new IntPtr(0xD), IntPtr.Zero,
-                    NativeMethods.SMTO_ABORTIFHUNG, 800, out _);
-            }
-            catch (Exception ex)
-            {
-                AppLog.Warn("WorkerW activation message failed: " + ex.Message);
-            }
+            if (IsRaisedDesktop(progman))
+                EnsureWallpaperWorker(progman);
+            else
+                TryActivateClassicWorkerW(progman);
         }
 
         var defView = FindDefView(progman);
@@ -798,27 +806,85 @@ public static class DesktopSurfaceLocator
             var owner = NativeMethods.GetParent(defView);
             if (owner != IntPtr.Zero)
             {
-                // Windows 11 24H2+ "raised desktop": Progman carries WS_EX_NOREDIRECTIONBITMAP,
-                // keeps SHELLDLL_DefView as a layered child and only draws layered children.
-                var raised = owner == progman &&
-                             (((long)NativeMethods.GetWindowLongPtr(progman, NativeMethods.GWL_EXSTYLE) &
-                               NativeMethods.WS_EX_NOREDIRECTIONBITMAP) != 0);
-                strategy = owner == progman
-                    ? (raised ? "Progman layered below icons" : "Progman below icons")
-                    : "WorkerW below icons";
-                return new DesktopSurface(owner, defView, raised);
+                // Windows 11 24H2+ "raised desktop" keeps SHELLDLL_DefView as a child of a
+                // WS_EX_NOREDIRECTIONBITMAP Progman; classic builds host it in a WorkerW.
+                strategy = owner == progman ? "Progman below icons" : "WorkerW below icons";
+                return new DesktopSurface(owner, defView);
             }
         }
 
         if (progman != IntPtr.Zero)
         {
-            var raised = ((long)NativeMethods.GetWindowLongPtr(progman, NativeMethods.GWL_EXSTYLE) &
-                          NativeMethods.WS_EX_NOREDIRECTIONBITMAP) != 0;
             strategy = "Progman fallback";
-            return new DesktopSurface(progman, IntPtr.Zero, raised);
+            return new DesktopSurface(progman, IntPtr.Zero);
         }
 
         return default;
+    }
+
+    /// <summary>
+    /// True for the Windows 11 24H2+ "raised desktop" layout: Progman carries
+    /// WS_EX_NOREDIRECTIONBITMAP and Explorer renders the wallpaper in a WorkerW child
+    /// that has to sit below our video surface.
+    /// </summary>
+    public static bool IsRaisedDesktop(IntPtr progman) =>
+        progman != IntPtr.Zero &&
+        ((long)NativeMethods.GetWindowLongPtr(progman, NativeMethods.GWL_EXSTYLE) &
+         NativeMethods.WS_EX_NOREDIRECTIONBITMAP) != 0;
+
+    /// <summary>
+    /// Makes sure Explorer's raised-desktop wallpaper WorkerW exists as a child of
+    /// Progman. Only the (0xD, 1) variant may be used here: the (0xD, 0) message used
+    /// on classic desktops removes that WorkerW again, leaving the desktop without its
+    /// wallpaper layer so the static background paints over our surface.
+    /// </summary>
+    public static bool EnsureWallpaperWorker(IntPtr progman)
+    {
+        if (progman == IntPtr.Zero) return false;
+        if (FindWallpaperWorker(progman) != IntPtr.Zero) return true;
+
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            try
+            {
+                NativeMethods.SendMessageTimeoutW(progman, 0x052C, new IntPtr(0xD), new IntPtr(1),
+                    NativeMethods.SMTO_ABORTIFHUNG, 1000, out _);
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("WorkerW activation message failed: " + ex.Message);
+            }
+
+            for (var wait = 0; wait < 10; wait++)
+            {
+                if (FindWallpaperWorker(progman) != IntPtr.Zero)
+                {
+                    AppLog.Info("Spawned Explorer's raised-desktop WorkerW wallpaper layer.");
+                    return true;
+                }
+                Thread.Sleep(40);
+            }
+        }
+        AppLog.Warn("Explorer did not create the raised-desktop WorkerW wallpaper layer.");
+        return false;
+    }
+
+    private static IntPtr FindWallpaperWorker(IntPtr parent) =>
+        parent == IntPtr.Zero ? IntPtr.Zero : NativeMethods.FindWindowExW(parent, IntPtr.Zero, "WorkerW", null);
+
+    private static void TryActivateClassicWorkerW(IntPtr progman)
+    {
+        try
+        {
+            NativeMethods.SendMessageTimeoutW(progman, 0x052C, new IntPtr(0xD), IntPtr.Zero,
+                NativeMethods.SMTO_ABORTIFHUNG, 800, out _);
+            NativeMethods.SendMessageTimeoutW(progman, 0x052C, IntPtr.Zero, IntPtr.Zero,
+                NativeMethods.SMTO_ABORTIFHUNG, 800, out _);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn("WorkerW activation message failed: " + ex.Message);
+        }
     }
 
     private static IntPtr FindDefView(IntPtr progman)

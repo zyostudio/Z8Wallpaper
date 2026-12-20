@@ -7,6 +7,9 @@ public static class StartupService
 {
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string ValueName = "Z8Wall";
+    public const string StartupArgument = "--startup";
+
+    private static string CommandForCurrentExecutable => "\"" + AppPaths.ExecutablePath + "\" " + StartupArgument;
 
     public static bool IsEnabled()
     {
@@ -28,8 +31,7 @@ public static class StartupService
         {
             using var key = Registry.CurrentUser.OpenSubKey(RunKey, writable: false);
             if (key?.GetValue(ValueName) is not string value || string.IsNullOrWhiteSpace(value)) return false;
-            var expected = "\"" + AppPaths.ExecutablePath + "\"";
-            return string.Equals(value.Trim(), expected, StringComparison.OrdinalIgnoreCase);
+            return string.Equals(value.Trim(), CommandForCurrentExecutable, StringComparison.OrdinalIgnoreCase);
         }
         catch (Exception ex)
         {
@@ -45,8 +47,7 @@ public static class StartupService
             using var key = Registry.CurrentUser.CreateSubKey(RunKey, writable: true);
             if (enabled)
             {
-                var command = "\"" + AppPaths.ExecutablePath + "\"";
-                key.SetValue(ValueName, command, RegistryValueKind.String);
+                key.SetValue(ValueName, CommandForCurrentExecutable, RegistryValueKind.String);
             }
             else
             {

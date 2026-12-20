@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Threading;
 using Z8Wall.Models;
 using Z8Wall.Services;
 using Z8Wall.ViewModels;
@@ -11,6 +12,7 @@ public partial class HomeView : UserControl
 {
     private MainViewModel? _vm;
     private string? _loadedPath;
+    private bool _unloading;
 
     public HomeView()
     {
@@ -19,11 +21,17 @@ public partial class HomeView : UserControl
         Loaded += (_, _) =>
         {
             if (_vm is null) Attach(DataContext as MainViewModel);
-            else EnsureLoaded();
+            SyncPreview();
             InfoScroller.ScrollToTop();
             // WPF focuses the first focusable control after the window activates, which can
             // scroll the info card. Put it back to the top once focus has settled.
-            Dispatcher.BeginInvoke(new Action(() => InfoScroller.ScrollToTop()), System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+            Dispatcher.BeginInvoke(new Action(() => InfoScroller.ScrollToTop()), DispatcherPriority.ApplicationIdle);
+        };
+        Unloaded += (_, _) => UnloadPreview();
+        IsVisibleChanged += (_, _) =>
+        {
+            if (IsVisible) SyncPreview();
+            else UnloadPreview();
         };
     }
 
@@ -47,57 +55,131 @@ public partial class HomeView : UserControl
             _vm.PreviewUnloadRequested += OnPreviewUnloadRequested;
             _vm.PreviewRestartRequested += OnPreviewRestartRequested;
             _vm.PropertyChanged += OnViewModelPropertyChanged;
-            EnsureLoaded();
+            SyncPreview();
+        }
+        else
+        {
+            UnloadPreview();
         }
     }
 
-    private void EnsureLoaded()
+    private void SyncPreview()
     {
-        if (_vm?.CurrentWallpaper is not { } item) return;
-        if (_loadedPath is not null && string.Equals(_loadedPath, item.FilePath, StringComparison.OrdinalIgnoreCase) && PreviewPlayer.Source is not null)
+        if (_vm is null)
         {
+            UnloadPreview();
             return;
         }
-        LoadItem(item);
+
+        if (!IsLoaded || !IsVisible || !_vm.ShouldPreviewStayLoaded ||
+            _vm.CurrentWallpaper is not { } item || _vm.HasPreviewError)
+        {
+            UnloadPreview();
+            return;
+        }
+
+        if (_loadedPath is null ||
+            !string.Equals(_loadedPath, item.FilePath, StringComparison.OrdinalIgnoreCase) ||
+            PreviewPlayer.Source is null)
+        {
+            LoadItem(item);
+            return;
+        }
+
+        SyncPlayState();
     }
 
-    private void OnPreviewLoadRequested(WallpaperItem item) => LoadItem(item);
-
-    private void LoadItem(WallpaperItem item)
+    private void SyncPlayState()
     {
+        if (_vm is null || _loadedPath is null) return;
         try
         {
-            _loadedPath = item.FilePath;
-            PreviewPlayer.Stop();
-            PreviewPlayer.Source = new Uri(item.FilePath, UriKind.Absolute);
-            if (_vm?.ShouldPreviewPlay == true) PreviewPlayer.Play();
+            if (_vm.ShouldPreviewPlay) PreviewPlayer.Play();
+            else PreviewPlayer.Pause();
         }
         catch (Exception ex)
         {
+            AppLog.Warn("Preview play state change failed: " + ex.Message);
+        }
+    }
+
+    private void OnPreviewLoadRequested(WallpaperItem item)
+    {
+        if (_vm is null || !IsLoaded || !IsVisible || !_vm.ShouldPreviewStayLoaded) return;
+        if (_vm.HasPreviewError) return;
+        LoadItem(item);
+    }
+
+    private void LoadItem(WallpaperItem item)
+    {
+        if (_vm is null || _vm.HasPreviewError) return;
+        if (string.Equals(_loadedPath, item.FilePath, StringComparison.OrdinalIgnoreCase) &&
+            PreviewPlayer.Source is not null)
+        {
+            SyncPlayState();
+            return;
+        }
+
+        try
+        {
+            _unloading = true;
+            try
+            {
+                PreviewPlayer.Stop();
+                PreviewPlayer.Close();
+                PreviewPlayer.Source = null;
+            }
+            finally
+            {
+                _unloading = false;
+            }
+
+            _loadedPath = item.FilePath;
+            PreviewPlayer.Source = new Uri(item.FilePath, UriKind.Absolute);
+            if (_vm.ShouldPreviewPlay) PreviewPlayer.Play();
+        }
+        catch (Exception ex)
+        {
+            UnloadPreview();
             _vm?.ReportPreviewFailure(ex.Message);
         }
     }
 
-    private void OnPreviewUnloadRequested()
+    private void OnPreviewUnloadRequested() => UnloadPreview();
+
+    private void UnloadPreview()
     {
+        _loadedPath = null;
+        if (_unloading) return;
+        _unloading = true;
         try
         {
-            _loadedPath = null;
             PreviewPlayer.Stop();
+            PreviewPlayer.Close();
             PreviewPlayer.Source = null;
         }
         catch
         {
             // Ignore player teardown errors.
         }
+        finally
+        {
+            _unloading = false;
+        }
     }
 
     private void OnPreviewRestartRequested()
     {
+        if (_vm is null) return;
+        if (_loadedPath is null || PreviewPlayer.Source is null)
+        {
+            if (_vm.CurrentWallpaper is { } item) LoadItem(item);
+            return;
+        }
         try
         {
             PreviewPlayer.Position = TimeSpan.Zero;
-            if (_vm?.ShouldPreviewPlay == true) PreviewPlayer.Play();
+            if (_vm.ShouldPreviewPlay) PreviewPlayer.Play();
         }
         catch
         {
@@ -111,27 +193,13 @@ public partial class HomeView : UserControl
         if (e.PropertyName is nameof(MainViewModel.CurrentWallpaper))
         {
             // Scroll the info card back to the top whenever a different wallpaper is selected.
-            Dispatcher.BeginInvoke(new Action(() => InfoScroller.ScrollToTop()), System.Windows.Threading.DispatcherPriority.Loaded);
+            Dispatcher.BeginInvoke(new Action(() => InfoScroller.ScrollToTop()), DispatcherPriority.Loaded);
+            SyncPreview();
             return;
         }
-        if (e.PropertyName is not (nameof(MainViewModel.ShouldPreviewPlay) or nameof(MainViewModel.HasPreviewError)))
+        if (e.PropertyName is nameof(MainViewModel.ShouldPreviewStayLoaded) or nameof(MainViewModel.ShouldPreviewPlay) or nameof(MainViewModel.HasPreviewError))
         {
-            return;
-        }
-
-        // Only drive the player once the loaded source matches the selected wallpaper.
-        if (_vm.CurrentWallpaper is not { } current) return;
-        if (!string.Equals(current.FilePath, _loadedPath, StringComparison.OrdinalIgnoreCase)) return;
-        if (_vm.HasPreviewError || PreviewPlayer.Source is null) return;
-
-        try
-        {
-            if (_vm.ShouldPreviewPlay) PreviewPlayer.Play();
-            else PreviewPlayer.Pause();
-        }
-        catch (Exception ex)
-        {
-            AppLog.Warn("Preview play state change failed: " + ex.Message);
+            SyncPreview();
         }
     }
 
@@ -172,14 +240,9 @@ public partial class HomeView : UserControl
 
     private void PreviewPlayer_MediaFailed(object sender, ExceptionRoutedEventArgs e)
     {
-        try
-        {
-            PreviewPlayer.Stop();
-        }
-        catch
-        {
-            // Ignore; the failure is reported below.
-        }
-        _vm?.ReportPreviewFailure(e.ErrorException?.Message);
+        if (_unloading) return;
+        var detail = e.ErrorException?.Message;
+        UnloadPreview();
+        _vm?.ReportPreviewFailure(detail);
     }
 }

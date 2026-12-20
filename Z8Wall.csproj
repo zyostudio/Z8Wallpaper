@@ -32,6 +32,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="7" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Resource Include="Assets\Brand\*.png" />
     <Resource Include="Assets\Brand\*.ico" />
     <Resource Include="Assets\Backgrounds\*.png" />
